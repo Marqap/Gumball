@@ -1,4 +1,6 @@
 # PureDarwin   [![PureDarwin Discord](https://dcbadge.limes.pink/api/server/https://discord.gg/9kz8XXRRcT?style=flat)](https://discord.gg/9kz8XXRRcT)
+> [!NOTE]
+> Gumball is still incomplete, I haven't even changed 1 thing
 
 ![logo-sm](https://github.com/user-attachments/assets/ea4bd560-3738-4486-80ab-2f313e4a33a1)
 
