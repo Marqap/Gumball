@@ -191,11 +191,11 @@ failure:
 #endif
 
 #ifdef ENABLE_DARWIN_FB
-// the presenter's hardware cursor (PDDRMFramebuffer): the kernel clips it to the first display and
-// moves it at the next vblank, so a pointer move repaints nothing
+// the presenter's hardware cursor (PDDRMFramebuffer) moves without repainting a frame
 #define FB_CURSOR_MAX 64
 static bool presenter_cursor_active;
 static uint32_t fb_cursor_pixels[FB_CURSOR_MAX * FB_CURSOR_MAX];
+static uint32_t presenter_cursor_width, presenter_cursor_height;
 
 static void
 fb_cursor_give_up(void)
@@ -260,16 +260,27 @@ fb_set_hardware_cursor(struct wld_buffer *buffer, int32_t hotspot_x,
 		presenter_cursor_active = false;
 		return false;
 	}
-	for (uint32_t y = 0; y < buffer->height; y++)
-		memcpy(fb_cursor_pixels + (size_t)y * buffer->width,
-		       (uint8_t *)buffer->map + (size_t)y * buffer->pitch,
-		       (size_t)buffer->width * 4);
+	bool same = presenter_cursor_active && presenter_cursor_width == buffer->width &&
+	            presenter_cursor_height == buffer->height;
+	size_t row_size = (size_t)buffer->width * 4;
+	for (uint32_t y = 0; y < buffer->height; y++) {
+		uint32_t *dst = fb_cursor_pixels + (size_t)y * buffer->width;
+		const uint8_t *src = (const uint8_t *)buffer->map + (size_t)y * buffer->pitch;
+		if (same && memcmp(dst, src, row_size) == 0)
+			continue;
+		same = false;
+		memcpy(dst, src, row_size);
+	}
 	wld_unmap(buffer);
+	if (same)
+		return true;
 	if (!framebuffer_cursor_image(fb_cursor_pixels, buffer->width, buffer->height)) {
 		fb_cursor_give_up();
 		return false;
 	}
 	presenter_cursor_active = true;
+	presenter_cursor_width = buffer->width;
+	presenter_cursor_height = buffer->height;
 	return true;
 }
 
@@ -285,8 +296,10 @@ fb_move_hardware_cursor(int32_t x, int32_t y, int32_t hotspot_x,
 		return;
 	}
 #endif
-	if (presenter_cursor_active && !framebuffer_cursor_move(x, y))
+	if (presenter_cursor_active && !framebuffer_cursor_move(x, y)) {
 		fb_cursor_give_up();
+		compositor_schedule_present();
+	}
 }
 #endif
 
@@ -337,6 +350,7 @@ static struct {
 	bool flip;
 	bool flip_renderer_failed;
 	unsigned flip_busy_streak;
+	uint64_t flip_acquire_deadline;
 	pixman_region32_t pending[2];
 	struct wl_event_source *flip_retry;
 } gpu;
@@ -954,6 +968,7 @@ gpu_try_flip_pair(void)
 	gpu.direct_tried = true;
 	gpu.flip_renderer_failed = false;
 	gpu.flip_busy_streak = 0;
+	gpu.flip_acquire_deadline = 0;
 	count = framebuffer_scanout_dmabufs(fds, &width, &height, &pitch);
 	if (count != 2) {
 		fprintf(stderr, "neuswc: the framebuffer did not export its flip pair\n");
@@ -1050,16 +1065,23 @@ gpu_present_flip(struct wld_buffer *buffer, struct wld_buffer *cursor, int32_t c
 		fb_stats_add(0, start);
 		return true;
 	}
-	int acquired = framebuffer_acquire_back(back);
+	int acquired = framebuffer_acquire_back(back, false);
 	if (acquired <= 0) {
 		pixman_region32_fini(&both);
 		if (acquired == 0) {
+			// Bound retries even when TryAcquire cannot take the presenter's lock.
+			if (gpu.flip_acquire_deadline == 0)
+				gpu.flip_acquire_deadline = (uint64_t)start->tv_sec * 1000000000ull +
+				                            start->tv_nsec + 100000000ull;
+			if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= gpu.flip_acquire_deadline)
+				return false;
 			gpu.flip_busy_streak = 0;
 			gpu_retry_flip_later(2);
 			return true;
 		}
 		return false;
 	}
+	gpu.flip_acquire_deadline = 0;
 	gpu.flip_renderer_failed = false;
 	result = wld_gl_present_scanout(swc_fb.backend.renderer, buffer, cursor, cursor_x, cursor_y,
 	                                all ? NULL : &both, back);

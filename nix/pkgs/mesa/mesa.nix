@@ -177,9 +177,9 @@ stdenv.mkDerivation rec {
       --replace-fail '#if DETECT_OS_LINUX || DETECT_OS_BSD' '#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE'
     ''}
   '' + lib.optionalString withNouveauDrm ''
-    # turing and newer stay on the nouveau GL driver, NOUVEAU_USE_ZINK=1 takes zink on NVK instead
+    # prefer Zink over NVK from Ada onwards, with NOUVEAU_USE_ZINK=1 for earlier GPUs
     substituteInPlace src/loader/loader.c \
-      --replace-fail 'r.value >= 0x160)' 'r.value >= 0x1a0)'
+      --replace-fail 'r.value >= 0x160)' 'r.value >= ${if withNvk then "0x190" else "0x1a0"})'
   '' + lib.optionalString withAsahiDrm ''
     # As with RADV, Honeykrisp dispatch tables use optional weak entrypoints.
     substituteInPlace src/asahi/vulkan/meson.build \
@@ -349,9 +349,53 @@ stdenv.mkDerivation rec {
     substituteInPlace src/nouveau/vulkan/meson.build \
       --replace-fail 'link_args: [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections],' \
                      "link_args: [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, '-Wl,-undefined,dynamic_lookup'],"
-    # major and minor come with sys/types.h
+    # devfs puts the clone slot above the low eight bits of the DRM minor, even for stat(path).
+    # Report the stable minor in VK_EXT_physical_device_drm and match it in Zink and Wayland.
     substituteInPlace src/nouveau/vulkan/nvk_physical_device.c \
-      --replace-fail '#include <sys/sysmacros.h>' '#include <sys/types.h>'
+      --replace-fail '#include <sys/sysmacros.h>' '#include <sys/types.h>' \
+      --replace-fail 'minor(nvkmd->drm.render_dev);' 'minor(nvkmd->drm.render_dev) & 0xff;' \
+      --replace-fail 'minor(nvkmd->drm.primary_dev);' 'minor(nvkmd->drm.primary_dev) & 0xff;'
+    substituteInPlace src/gallium/drivers/zink/zink_screen.c \
+      --replace-fail 'drm_props.renderMajor == dev_major &&' 'drm_props.hasRender && drm_props.renderMajor == dev_major &&' \
+      --replace-fail 'drm_props.renderMinor == dev_minor)' '(drm_props.renderMinor & 0xff) == (dev_minor & 0xff))'
+    substituteInPlace src/vulkan/wsi/wsi_common_wayland.c \
+      --replace-fail 'minor(display->main_device) == wsi_wl->wsi->drm_info.renderMinor' \
+                     '(minor(display->main_device) & 0xff) == (wsi_wl->wsi->drm_info.renderMinor & 0xff)' \
+      --replace-fail 'minor(display->main_device) == wsi_wl->wsi->drm_info.primaryMinor' \
+                     '(minor(display->main_device) & 0xff) == (wsi_wl->wsi->drm_info.primaryMinor & 0xff)'
+    # A fallback to LINEAR is valid when allocating storage. An imported dma-buf
+    # already has a layout, including its stride, and must keep the explicit modifier.
+    substituteInPlace src/gallium/drivers/zink/zink_resource.c \
+      --replace-fail '   if (!success)
+          return roc_fail_and_free_object;
+
+       if (ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && srgb &&' \
+                     '   if (!success || (winsys_modifier &&
+                        (ici.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+                         mod != alloc_info->whandle->modifier)))
+          return roc_fail_and_free_object;
+
+       if (ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && srgb &&'
+    # NIL computes the pitch of block-linear images. A foreign pitch that NIL
+    # cannot represent must fail the import instead of tripping its assertion.
+    substituteInPlace src/nouveau/vulkan/nvk_image.c \
+      --replace-fail '.explicit_row_stride_B = explicit_row_stride_B[plane],' \
+                     '.explicit_row_stride_B = image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR ? explicit_row_stride_B[plane] : 0,' \
+      --replace-fail '   const enum pipe_format plane0_format = image->planes[0].nil.format.p_format;' \
+                     '   for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+          if (explicit_row_stride_B[plane] &&
+              explicit_row_stride_B[plane] != image->planes[plane].nil.levels[0].row_stride_B)
+             return vk_error(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+       }
+
+       const enum pipe_format plane0_format = image->planes[0].nil.format.p_format;'
+    # KHR_display needs atomic KMS. Nouveau defaults to legacy KMS, where the missing CRTC_ID
+    # connector property made display enumeration return VK_ERROR_OUT_OF_HOST_MEMORY.
+    substituteInPlace src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_pdev.c \
+      --replace-fail '   /* TODO: Test if the FD is usable? */' '   if (fd >= 0 && drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0) {
+          close(fd);
+          fd = -1;
+       }'
     substituteInPlace src/nouveau/vulkan/nvk_instance.c \
       --replace-fail 'if (build_id_len < BUILD_ID_EXPECTED_HASH_LENGTH)' \
                      'if (build_id_len < (DETECT_OS_APPLE ? 16 : BUILD_ID_EXPECTED_HASH_LENGTH))'

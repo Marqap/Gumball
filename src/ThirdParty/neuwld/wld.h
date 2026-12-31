@@ -330,6 +330,9 @@ enum wld_gl_present_result {
 enum wld_gl_present_result wld_gl_present_damage(struct wld_renderer *renderer, struct wld_buffer *buffer,
                                                  struct wld_buffer *cursor, int32_t cursor_x, int32_t cursor_y,
                                                  const pixman_region32_t *damage, uint32_t *pixels, size_t pitch);
+bool wld_gl_readback(struct wld_renderer *renderer, struct wld_buffer *buffer, uint32_t *pixels, size_t pitch);
+// the explicit, single-plane modifiers the renderer samples, or -1 for the legacy list
+int wld_gl_query_dmabuf_modifiers(struct wld_renderer *renderer, uint32_t format, int max, uint64_t *modifiers);
 uint32_t wld_gl_scanout_resource(struct wld_renderer *renderer);
 // the most displays that get their own imported flip pair
 #define WLD_GL_MAX_OUTPUTS 8
@@ -352,5 +355,8 @@ const char *wld_gl_renderer_render_node(struct wld_renderer *renderer);
 // a client's dma-buf (a DRM fourcc, one plane) as a buffer the renderer draws from without a copy, NULL when it cannot be imported
 struct wld_buffer *wld_gl_import_dmabuf(struct wld_renderer *renderer, int fd, uint32_t width, uint32_t height, uint32_t format,
                                         uint32_t pitch, uint32_t offset, uint64_t modifier);
+// True if GL reads are complete or covered by a caller-owned fence fd. Pass NULL to wait synchronously.
+// On success, an output fd of -1 means the buffer can be released immediately.
+bool wld_gl_buffer_release_fence(struct wld_renderer *renderer, struct wld_buffer *buffer, int *fence_fd);
 
 #endif

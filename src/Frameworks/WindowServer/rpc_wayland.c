@@ -1777,6 +1777,7 @@ static struct {
     struct wl_cursor_theme *theme;
     struct wl_surface *surface;
     struct wl_buffer *buffer;
+    struct wl_buffer *surfaceBuffer;
     int hotX, hotY;
     int hidden;
     uint32_t enterSerial;
@@ -1827,9 +1828,12 @@ static void cursorApplyLocked(void) {
     }
     if (cursor.surface == NULL)
         cursor.surface = wl_compositor_create_surface(ws.compositor);
-    wl_surface_attach(cursor.surface, cursor.buffer, 0, 0);
-    wl_surface_damage(cursor.surface, 0, 0, INT32_MAX, INT32_MAX);
-    wl_surface_commit(cursor.surface);
+    if (cursor.surfaceBuffer != cursor.buffer) {
+        wl_surface_attach(cursor.surface, cursor.buffer, 0, 0);
+        wl_surface_damage(cursor.surface, 0, 0, INT32_MAX, INT32_MAX);
+        wl_surface_commit(cursor.surface);
+        cursor.surfaceBuffer = cursor.buffer;
+    }
     wl_pointer_set_cursor(ws.pointer, cursor.enterSerial, cursor.surface, cursor.hotX, cursor.hotY);
 }
 
@@ -1897,6 +1901,8 @@ void _windowServerSetCursorImage(const void *argb, int width, int height, int ho
     if (cursor.imageBuffer != NULL) {
         if (cursor.buffer == cursor.imageBuffer)
             cursor.buffer = NULL;
+        if (cursor.surfaceBuffer == cursor.imageBuffer)
+            cursor.surfaceBuffer = NULL;
         wl_buffer_destroy(cursor.imageBuffer);
         munmap(cursor.imagePixels, cursor.imageSize);
         cursor.imageBuffer = NULL;
@@ -4186,7 +4192,8 @@ static int wsPresentDMABufOn(struct wsWindow *window, int fd, int width, int hei
         static int count;
 
         if (++count == 1 || count % 100 == 0)
-            fprintf(stderr, "WindowServer: wayland dma-buf presents: %d, buffer %llu, %dx%d stride %d fourcc %.4s\n", count, (unsigned long long)bufferID, width, height, stride, (char *)&fourcc);
+            fprintf(stderr, "WindowServer: wayland dma-buf presents: %d, window %d buffer %llu, %dx%d stride %d fourcc %.4s modifier %llx\n",
+                    count, window->windowID, (unsigned long long)bufferID, width, height, stride, (char *)&fourcc, (unsigned long long)modifier);
     }
     __atomic_store_n(&window->dma[slot].busy, 1, __ATOMIC_RELEASE);
     windowAttachBuffer(window, window->dma[slot].buffer);
@@ -4206,8 +4213,7 @@ static int wsPresentDMABufOn(struct wsWindow *window, int fd, int width, int hei
     return 1;
 }
 
-// the window's GPU buffer as a wl_buffer of the compositor, made once and then attached for each frame: the pixels never pass through this
-// process. The compositor may read it while the next frame is drawn, a frame can tear
+// the window's GPU buffer is imported once and reused after release. The pixels never pass through this process.
 int _windowServerPresentDMABuf(int windowID, int fd, int width, int height, int stride, uint32_t fourcc, uint64_t modifier, uint64_t bufferID,
                                int dx, int dy, int dw, int dh) {
     struct wsWindow *window;
